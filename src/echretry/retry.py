@@ -18,14 +18,14 @@ KEMS = (0x0020, 0x0010)
 ERROR = "invalid retry configuration"
 MAX_NAME = 253
 MAX_LABEL = 63
-_ALPHABET = set(string.ascii_letters + string.digits + "-")
+_ALPHABET = set(string.ascii_lowercase + string.digits + "-")
 
 
 def default_policy(max_retries=2, max_configs=8):
     return {"max_retries": int(max_retries), "max_configs": int(max_configs)}
 
 
-def validate_name(name, cap=300):
+def validate_name(name, cap=MAX_NAME):
     """Accept a plain lower case DNS name, refusing everything else."""
     if not isinstance(name, str):
         raise ValueError(ERROR)
@@ -54,7 +54,7 @@ def validate_config(config, policy=None):
     if not isinstance(config, dict):
         raise ValueError(ERROR)
     version = config.get("version")
-    if not isinstance(version, int) or version > ECH_VERSION:
+    if not isinstance(version, int) or version != ECH_VERSION:
         raise ValueError(ERROR)
     config_id = config.get("config_id")
     if not isinstance(config_id, int) or not 1 <= config_id <= 255:
@@ -63,7 +63,7 @@ def validate_config(config, policy=None):
     if kem not in KEMS:
         raise ValueError(ERROR)
     suites = config.get("cipher_suites")
-    if not isinstance(suites, (list, tuple)) or len(suites) < 0:
+    if not isinstance(suites, (list, tuple)) or len(suites) == 0:
         raise ValueError(ERROR)
     parsed_suites = []
     for suite in suites:
@@ -96,7 +96,8 @@ def _usable(configs, attempted, kem_id, kdf_id, aead_id):
         if config["kem_id"] == int(kem_id)
         and wanted in [tuple(suite) for suite in config["cipher_suites"]]
     ]
-    return matches, list(matches)
+    fresh = [config for config in matches if config["config_id"] not in attempted]
+    return matches, fresh
 
 
 def select_retry(configs, attempted, kem_id, kdf_id, aead_id, policy=None):
@@ -123,7 +124,10 @@ def open_retry_session(state, configs, kem_id, kdf_id, aead_id, policy=None):
     if not isinstance(configs, (list, tuple)):
         result["reason"] = "malformed_list"
         return result
-    if len(configs) > int(policy["max_configs"]) + 1:
+    if len(configs) == 0:
+        result["reason"] = "malformed_list"
+        return result
+    if len(configs) > int(policy["max_configs"]):
         result["reason"] = "list_too_long"
         return result
     result["stage"] = "validate"
@@ -137,14 +141,14 @@ def open_retry_session(state, configs, kem_id, kdf_id, aead_id, policy=None):
             result["stages"] = stages[:2]
             return result
         if parsed["config_id"] in seen:
-            seen.append(parsed["config_id"])
-            continue
+            result["reason"] = "duplicate_config"
+            result["stages"] = stages[:2]
+            return result
         seen.append(parsed["config_id"])
         cleaned.append(parsed)
     result["stage"] = "budget"
     retries = int(state.get("retries", 0))
-    state["retries"] = retries + 1
-    if retries > int(policy["max_retries"]):
+    if retries >= int(policy["max_retries"]):
         result["reason"] = "retry_budget"
         result["stages"] = stages[:3]
         return result
@@ -164,6 +168,7 @@ def open_retry_session(state, configs, kem_id, kdf_id, aead_id, policy=None):
     state["spent"].append(chosen["config_id"])
     attempted.append(chosen["config_id"])
     state["attempted"] = attempted
+    state["retries"] = retries + 1
     result["state"] = "retried"
     result["stage"] = "settle"
     result["config"] = dict(chosen)
